@@ -1,0 +1,10 @@
+# Haxe build outputs
+*.zip
+*.7z
+*.tar.gz
+
+# Generated files
+bin/
+build/
+export/
+*.tmp

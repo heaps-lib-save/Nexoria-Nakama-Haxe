@@ -1,0 +1,11 @@
+{
+  "name": "nakama-haxe",
+  "license": "Apache-2.0",
+  "tags": ["nakama", "game-server", "client", "realtime", "cross-platform"],
+  "description": "Nakama client SDK for Haxe - full-featured game server client with REST API and real-time WebSocket support",
+  "version": "2.9.0",
+  "releasenote": "Initial Haxe port of Nakama C++ Client SDK v2.9.0",
+  "contributors": ["Nakama Authors"],
+  "classPath": "src/",
+  "dependencies": {}
+}

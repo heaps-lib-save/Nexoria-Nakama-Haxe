@@ -1,0 +1,6 @@
+-cp src
+-cp test
+-D analyzer-optimize
+
+--hl bin/test.hl
+-main TestRunner
