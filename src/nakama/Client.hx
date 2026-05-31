@@ -873,12 +873,11 @@ class Client implements ClientInterface {
         var body = payload != null ? payload : "";
         var headers:NStringMap = [
             "Accept" => "application/json",
-            "Content-Type" => "application/json",
-            "Authorization" => 'Bearer $httpKey'
+            "Content-Type" => "application/json"
         ];
         var req:NHttpRequest = {
             method: POST,
-            path: "/v2/rpc/" + id,
+            path: "/v2/rpc/" + id + "?http_key=" + httpKey,
             headers: headers,
             queryArgs: [],
             body: body

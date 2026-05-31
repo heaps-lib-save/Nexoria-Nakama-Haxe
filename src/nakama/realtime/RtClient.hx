@@ -184,7 +184,8 @@ class RtClient implements RtClientInterface {
     }
 
     public function sendMatchData(matchId:String, opCode:haxe.Int64, data:NBytes, ?presences:Array<UserPresence>):Void {
-        var msg:Dynamic = {match_id: matchId, op_code: Std.string(opCode), data: data};
+        var encoded = haxe.crypto.Base64.encode(haxe.io.Bytes.ofString(data));
+        var msg:Dynamic = {match_id: matchId, op_code: Std.parseInt(Std.string(opCode)), data: encoded};
         if (presences != null && presences.length > 0) {
             msg.presences = presences;
         }
@@ -318,7 +319,7 @@ class RtClient implements RtClientInterface {
     }
 
     public function sendPartyData(partyId:String, opCode:haxe.Int64, data:NBytes):Void {
-        sendMessage("party_data_send", {party_id: partyId, op_code: Std.string(opCode), data: data}, null, null);
+        sendMessage("party_data_send", {party_id: partyId, op_code: Std.parseInt(Std.string(opCode)), data: haxe.crypto.Base64.encode(haxe.io.Bytes.ofString(data))}, null, null);
     }
 
     // ===== Party (async) =====
