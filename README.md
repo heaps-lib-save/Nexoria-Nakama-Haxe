@@ -17,15 +17,15 @@ Nakama Haxe 客户端 SDK，支持 REST API 和实时 WebSocket 通信。
 - Haxe 4.3+
 - Nakama Server 3.x (REST v2 API)
 
-## Installation / 安装Storage
+## Installation / 安装
 
 ```bash
-haxelib git nakama-haxe https://github.com/MaoPou/nakama-haxe.git
+haxelib git nakama-haxe https://github.com/heaps-lib-save/Nexoria-Nakama-Haxe.git
 ```
 
 ## Quick Start / 快速开始
 
-[Read 中文](https://github.com/heaps-lib-save/Rhythm-Versa-Nakama-Haxe/blob/main/README_CN.md) | [Read English](https://github.com/heaps-lib-save/Rhythm-Versa-Nakama-Haxe/blob/main/README_EN.md)
+[中文使用手册](README_CN.md) | [English guide](README_EN.md)
 
 
 ## Auth Methods / 认证方式
