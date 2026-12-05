@@ -1,7 +1,7 @@
 package nakama;
 
+import haxe.Int64;
 import haxe.crypto.Base64;
-import haxe.io.Bytes;
 
 /**
  * Default implementation of SessionInterface.
@@ -17,38 +17,54 @@ class Session implements SessionInterface {
     public var expireTime(default, null):NTimestamp;
     public var variables(default, null):NStringMap;
 
-    static var BASE64URL_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    var refreshExpireTime:NTimestamp;
 
     public function new(authToken:String, refreshToken:String) {
         this.authToken = authToken;
         this.refreshToken = refreshToken;
-        this.variables = new Map<String, String>();
-        parseToken(authToken);
+        var claims = decodeClaims(authToken);
+        created = claims.exists("iat");
+        createTime = timestampMs(claims["iat"]);
+        expireTime = timestampMs(claims["exp"]);
+        refreshExpireTime = timestampMs(decodeClaims(refreshToken)["exp"]);
+        username = stringClaim(claims["usn"]);
+        userId = stringClaim(claims["uid"]);
+        variables = new Map<String, String>();
+        var claimsVariables = claims["vrs"];
+        if (isObject(claimsVariables)) {
+            for (key in Reflect.fields(claimsVariables)) {
+                variables.set(key, Std.string(Reflect.field(claimsVariables, key)));
+            }
+        }
     }
 
-    function parseToken(token:String) {
+    static function decodeClaims(token:String):haxe.DynamicAccess<Dynamic> {
+        if (token == null) return {};
+        var parts = token.split(".");
+        if (parts.length != 3 || parts[0] == "" || parts[1] == "" || parts[2] == "") return {};
         try {
-            var parts = token.split(".");
-            if (parts.length < 2) return;
-
-            // Decode JWT payload (base64url with custom alphabet)
-            var payload = base64urlDecode(parts[1]);
-            var json:haxe.DynamicAccess<Dynamic> = haxe.Json.parse(payload);
-
-            created = json.exists("iat");
-            expireTime = json.exists("exp") ? cast(json["exp"], Int) * 1000 : 0;
-            username = json.exists("usn") ? cast(json["usn"], String) : "";
-            userId = json.exists("uid") ? cast(json["uid"], String) : "";
-
-            if (json.exists("vrs")) {
-                var vrs:haxe.DynamicAccess<Dynamic> = json["vrs"];
-                for (key in vrs.keys()) {
-                    variables.set(key, Std.string(vrs[key]));
-                }
-            }
-        } catch (e:Dynamic) {
-            // Token parsing failed - leave defaults
+            var claims = haxe.Json.parse(base64urlDecode(parts[1]));
+            return isObject(claims) ? claims : {};
+        } catch (_:haxe.Exception) {
+            return {};
         }
+    }
+
+    static function isObject(value:Dynamic):Bool {
+        return value != null && Reflect.isObject(value) && !Std.isOfType(value, Array) && !Std.isOfType(value, String);
+    }
+
+    static function stringClaim(value:Dynamic):String {
+        return Std.isOfType(value, String) ? value : "";
+    }
+
+    static function timestampMs(value:Dynamic):NTimestamp {
+        if (!Std.isOfType(value, Int) && !Std.isOfType(value, Float)) return 0;
+        var seconds:Float = value;
+        // JSON numbers can represent integers exactly through 2^53-1. That bound
+        // still fits in a signed Int64 after conversion from seconds to milliseconds.
+        if (!Math.isFinite(seconds) || seconds <= 0 || seconds > 9007199254740991.0 || seconds % 1 != 0) return 0;
+        return Int64.fromFloat(seconds) * 1000;
     }
 
     static function base64urlDecode(input:String):String {
@@ -74,7 +90,7 @@ class Session implements SessionInterface {
     }
 
     public function isExpiredAt(now:NTimestamp):Bool {
-        return expireTime <= now;
+        return expireTime == 0 || expireTime <= now;
     }
 
     public function isRefreshExpired():Bool {
@@ -82,7 +98,7 @@ class Session implements SessionInterface {
     }
 
     public function isRefreshExpiredAt(now:NTimestamp):Bool {
-        return expireTime <= now;
+        return refreshExpireTime == 0 || refreshExpireTime <= now;
     }
 
     public function getVariables():NStringMap return variables;

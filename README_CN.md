@@ -287,7 +287,8 @@ trace(loggedOut);  // true
 | `getUserId()` | `String` | 已认证用户的 UUID |
 | `getUsername()` | `String` | 已认证用户的显示名称 |
 | `isExpired()` | `Bool` | 访问令牌是否已过期 |
-| `getExpireTimeMs()` | `NTimestamp` | 令牌过期时间戳（毫秒） |
+| `isRefreshExpired()` | `Bool` | 刷新令牌是否已过期，缺失或无效时返回 `true` |
+| `getExpireTime()` | `NTimestamp` | 访问令牌的 Unix 过期时间戳（毫秒） |
 | `getVariables()` | `NStringMap` | 认证响应中的键值对 |
 
 ---
@@ -667,6 +668,7 @@ rt.disconnect();
 | 方法 | 说明 |
 |--------|------|
 | `connect(session, createStatus)` | 打开 WebSocket 连接 |
+| `connectAsync(session, createStatus)` | WebSocket 打开后完成，握手失败或打开前关闭时返回错误 |
 | `disconnect()` | 关闭连接 |
 | `isConnected()` | 检查连接状态 |
 | `setListener(listener)` | 设置事件监听器 |

@@ -1,16 +1,24 @@
 package nakama.transport;
 
-import haxe.Http;
+import nakama.transport.HttpTransportInterface.InternalStatusCodes;
+
+#if js
+import js.html.XMLHttpRequest;
+#elseif sys
+import haxe.io.Bytes;
 import haxe.io.BytesOutput;
+import haxe.io.Eof;
+import haxe.io.Input;
+import haxe.io.Output;
+import sys.net.Socket;
+#end
 
 /**
- * Default HTTP transport implementation using haxe.Http.
- * This provides a cross-platform HTTP client that works on all Haxe targets.
- * Requests are queued and processed synchronously in the tick() method.
+ * Default HTTP transport for browsers and system targets.
+ * Each tick starts queued requests. Browser requests complete asynchronously.
  *
- * 默认的 HTTP 传输实现，基于 haxe.Http。
- * 提供可在所有 Haxe 目标平台上运行的跨平台 HTTP 客户端。
- * 请求排队后在 tick() 方法中同步处理。
+ * 浏览器和系统目标的默认 HTTP 传输。
+ * tick() 启动排队的请求。浏览器请求异步完成。
  */
 class HttpTransport implements HttpTransportInterface {
     /** Base URI for all requests. / 所有请求的基础 URI。 */
@@ -42,17 +50,12 @@ class HttpTransport implements HttpTransportInterface {
 
     /**
      * Process the pending request queue.
-     * Requests are dequeued and executed synchronously one by one.
+     * Requests are started in queue order.
      *
      * 处理待处理请求队列。
-     * 请求按顺序出队并同步执行。
+     * 请求按出队顺序启动。
      */
     public function tick():Void {
-        // Process any pending requests.
-        // In haxe.Http, requests are processed synchronously when send() is called,
-        // but we process the queue here for compatibility with the tick-based model.
-        // haxe.Http 中请求在调用 send() 时同步处理，
-        // 但这里通过队列模型保持与 tick 机制的兼容性。
         while (pendingRequests.length > 0) {
             var pending = pendingRequests.shift();
             executeRequest(pending.req, pending.cb);
@@ -75,74 +78,77 @@ class HttpTransport implements HttpTransportInterface {
         pendingRequests = [];
     }
 
-    /**
-     * Build the URL, create the haxe.Http object, send the request, and invoke the callback.
-     * 构建 URL、创建 haxe.Http 对象、发送请求并调用回调。
-     */
     function executeRequest(req:NHttpRequest, callback:NHttpResponseCallback):Void {
         var url = buildUrl(req.path, req.queryArgs);
-        var http = new Http(url);
+        var method = switch (req.method) {
+            case GET: "GET";
+            case POST: "POST";
+            case PUT: "PUT";
+            case DEL: "DELETE";
+        };
+        var body = req.method != GET && req.body != "" ? req.body : null;
 
-        #if (sys || hxnodejs)
+        #if js
+        var connectionError:NHttpResponse = null;
+        try {
+            var xhr = new XMLHttpRequest();
+            xhr.open(method, url, true);
+            xhr.timeout = timeout > 0 ? timeout : 0;
+            for (key in req.headers.keys()) xhr.setRequestHeader(key, req.headers[key]);
+            xhr.onload = _ -> {
+                callback(xhr.status > 0
+                    ? httpResponse(xhr.status, xhr.responseText)
+                    : transportFailure(InternalStatusCodes.CONNECTION_ERROR, "HTTP network failure"));
+            };
+            xhr.onerror = _ -> callback(transportFailure(InternalStatusCodes.CONNECTION_ERROR, "HTTP network failure"));
+            xhr.ontimeout = _ -> callback(transportFailure(InternalStatusCodes.CONNECTION_ERROR, "HTTP request timed out"));
+            xhr.onabort = _ -> callback(transportFailure(InternalStatusCodes.CANCELLED_BY_USER, "HTTP request aborted"));
+            xhr.send(body);
+        } catch (error:haxe.Exception) {
+            connectionError = transportFailure(InternalStatusCodes.CONNECTION_ERROR, error.message);
+        }
+        if (connectionError != null) callback(connectionError);
+        #elseif sys
+        var http = new NativeHttp(url);
         http.cnxTimeout = timeout / 1000;
+        for (key in req.headers.keys()) http.setHeader(key, req.headers[key]);
+        if (body != null) http.setPostData(body);
+
+        var status = 0;
+        var errorMessage:String = null;
+        var bytes = new BytesOutput();
+        http.onStatus = value -> status = value;
+        http.onError = message -> errorMessage = message;
+        try {
+            http.customRequest(req.method != GET, bytes, null, method);
+        } catch (error:haxe.Exception) {
+            errorMessage = error.message;
+        }
+        // sys.Http reports completed HTTP error responses through onError too.
+        if (status == 0 || (errorMessage != null && errorMessage != 'Http Error #$status')) {
+            callback(transportFailure(InternalStatusCodes.CONNECTION_ERROR, errorMessage));
+        } else {
+            callback(httpResponse(status, bytes.getBytes().toString()));
+        }
+        #else
+        callback(transportFailure(InternalStatusCodes.NOT_INITIALIZED_ERROR, "HTTP transport unavailable on this target"));
         #end
+    }
 
-        // Set headers / 设置请求头
-        for (key in req.headers.keys()) {
-            http.setHeader(key, req.headers[key]);
-        }
-
-        // Set the request body / 设置请求体
-        if (req.body != null && req.body.length > 0) {
-            http.setPostData(req.body);
-        }
-
-        var lastStatus:Int = 200;
-        var finished:Bool = false;
-
-        http.onData = function(data:String) {
-            if (finished) return;
-            finished = true;
-            callback({
-                statusCode: lastStatus,
-                body: data,
-                errorMessage: ""
-            });
+    static function httpResponse(status:Int, body:String):NHttpResponse {
+        return {
+            statusCode: status,
+            body: body == null ? "" : body,
+            errorMessage: status >= 200 && status < 400 ? "" : 'Http Error #$status'
         };
+    }
 
-        http.onError = function(error:String) {
-            if (finished) return;
-            finished = true;
-            callback({
-                statusCode: lastStatus,
-                body: "",
-                errorMessage: error
-            });
+    static function transportFailure(status:Int, message:String):NHttpResponse {
+        return {
+            statusCode: status,
+            body: "",
+            errorMessage: message == null || message == "" ? "HTTP network failure" : message
         };
-
-        http.onStatus = function(status:Int) {
-            lastStatus = status;
-        };
-
-        switch (req.method) {
-            case GET:
-                http.request(false);
-            case POST:
-                http.request(true);
-            case PUT, DEL:
-                var methodStr:String = req.method == PUT ? "PUT" : "DELETE";
-                var responseBytes = new BytesOutput();
-                http.customRequest(true, responseBytes, methodStr);
-                if (!finished) {
-                    finished = true;
-                    var data = responseBytes.getBytes().toString();
-                    callback({
-                        statusCode: lastStatus,
-                        body: data,
-                        errorMessage: ""
-                    });
-                }
-        }
     }
 
     /**
@@ -156,17 +162,59 @@ class HttpTransport implements HttpTransportInterface {
         }
         url += path;
 
-        var first = true;
+        var separator = url.indexOf("?") == -1 ? "?" : "&";
         for (key in queryArgs.keys()) {
-            if (first) {
-                url += "?";
-                first = false;
-            } else {
-                url += "&";
-            }
-            url += StringTools.urlEncode(key) + "=" + StringTools.urlEncode(queryArgs[key]);
+            url += separator + StringTools.urlEncode(key) + "=" + StringTools.urlEncode(queryArgs[key]);
+            separator = "&";
         }
 
         return url;
     }
 }
+
+#if sys
+private class NativeHttp extends sys.Http {
+    override function readHttpResponse(output:Output, socket:Socket):Void {
+        // Haxe 4.3 retries EOF indefinitely while reading response headers.
+        var original = socket.input;
+        @:privateAccess socket.input = new ResponseInput(socket, this);
+        try {
+            super.readHttpResponse(output, socket);
+        } catch (error:haxe.Exception) {
+            @:privateAccess socket.input = original;
+            throw error;
+        }
+        @:privateAccess socket.input = original;
+    }
+}
+
+private class ResponseInput extends Input {
+    final socket:Socket;
+    final source:Input;
+    final http:sys.Http;
+
+    public function new(socket:Socket, http:sys.Http) {
+        this.socket = socket;
+        this.source = socket.input;
+        this.http = http;
+    }
+
+    override public function readBytes(bytes:Bytes, position:Int, length:Int):Int {
+        if (length == 0) return 0;
+        #if eval
+        // Plain eval sockets may raise an interpreter-level timeout from recv.
+        // TLS streams can already have decrypted data, so keep their own wait.
+        if (http.cnxTimeout > 0 && !StringTools.startsWith(http.url, "https://")
+            && Socket.select([socket], [], [], http.cnxTimeout).read.length == 0) {
+            throw new haxe.Exception("HTTP request timed out");
+        }
+        #end
+        if (http.responseHeaders != null) return source.readBytes(bytes, position, length);
+        try {
+            var count = source.readBytes(bytes, position, length);
+            if (count > 0) return count;
+        } catch (_:Eof) {}
+        throw new haxe.Exception("Connection closed before HTTP response headers");
+    }
+}
+#end

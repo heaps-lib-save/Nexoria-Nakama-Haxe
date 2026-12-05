@@ -9,36 +9,51 @@ import nakama.transport.*;
 import haxe.Json;
 import haxe.Timer;
 
+private enum ConnectionState {
+    Idle;
+    Connecting;
+    Connected;
+    Disconnecting;
+}
+
+private typedef PendingRequest = {
+    var success:Dynamic->Void;
+    var error:RtErrorCallback;
+}
+
 /**
  * Default real-time client implementation for Nakama server.
  * Communicates over WebSocket using JSON protocol.
  */
 class RtClient implements RtClientInterface {
+    static inline var CLOSE_ERROR = "Realtime connection could not be closed";
+
     var transport:RtTransportInterface;
     var listener:RtClientListenerInterface;
     var userData:Dynamic;
     var host:String;
     var port:Int;
     var ssl:Bool;
-    var session:SessionPtr;
     var heartbeatIntervalMs:Int;
     var lastHeartbeat:Float;
-    var connected:Bool;
-    var connecting:Bool;
+    var state:ConnectionState = Idle;
+    var generation:Int = 0;
+    var awaitingDisconnect:Bool = false;
+    var pendingConnect:Promise<Unit>;
     var nextCorrelationId:Int;
-    var pendingCallbacks:Map<String, {success:Dynamic, error:RtErrorCallback}>;
+    var pendingCallbacks:Map<String, PendingRequest>;
     var messageQueue:Array<String>;
+    var transportDepth:Int = 0;
+    var transportEvents:Array<Void->Void> = [];
 
     public function new(host:String, port:Int, ssl:Bool, ?existingTransport:RtTransportPtr) {
         this.host = host;
         this.port = port;
         this.ssl = ssl;
-        this.connected = false;
-        this.connecting = false;
         this.nextCorrelationId = 1;
         this.heartbeatIntervalMs = 5000;
         this.messageQueue = [];
-        this.pendingCallbacks = new Map<String, {success:Dynamic, error:RtErrorCallback}>();
+        this.pendingCallbacks = new Map<String, PendingRequest>();
 
         if (existingTransport != null) {
             transport = existingTransport;
@@ -46,23 +61,22 @@ class RtClient implements RtClientInterface {
             transport = new WebSocketTransport();
         }
 
-        transport.setConnectCallback(onTransportConnected);
-        transport.setDisconnectCallback(onTransportDisconnected);
-        transport.setErrorCallback(onTransportError);
-        transport.setMessageCallback(onTransportMessage);
+        bindTransportCallbacks();
     }
 
     public function tick():Void {
-        transport.tick();
+        var activeGeneration = generation;
+        if (!runTransport(transport.tick) && generation == activeGeneration) {
+            onTransportError("Realtime transport failed while processing events");
+        }
 
-        // Process queued messages
-        while (messageQueue.length > 0) {
-            var msg = messageQueue.shift();
-            processMessage(msg);
+        activeGeneration = generation;
+        while (generation == activeGeneration && messageQueue.length > 0) {
+            processMessage(messageQueue.shift(), pendingCallbacks, listener);
         }
 
         // Send heartbeat
-        if (connected) {
+        if (state == Connected) {
             var now = Timer.stamp();
             if (now - lastHeartbeat > heartbeatIntervalMs / 1000) {
                 sendHeartbeat();
@@ -80,38 +94,66 @@ class RtClient implements RtClientInterface {
 
     // ===== Connection =====
     public function connect(session:SessionPtr, createStatus:Bool, ?protocol:NRtClientProtocol):Void {
-        this.session = session;
-        connecting = true;
-
-        var scheme = ssl ? "wss" : "ws";
-        var actualPort = port == DEFAULT_PORT ? 7350 : port;
-        var url = '$scheme://$host:$actualPort/ws?lang=en&status=${createStatus}&token=${session.getAuthToken()}';
-        var transportType = protocol == Protobuf ? Binary : Text;
-
-        transport.connect(url, transportType);
+        startConnection(session, createStatus, protocol, null);
     }
 
     public function connectAsync(session:SessionPtr, createStatus:Bool, ?protocol:NRtClientProtocol):Promise<Unit> {
-        var p = new Promise<Unit>();
-        connect(session, createStatus, protocol);
-        // The connection is async - we just start it and resolve when onConnect fires
-        // Store the promise to resolve later
-        var cid = "" + (nextCorrelationId++);
-        pendingCallbacks[cid] = {success: function(v) p.resolve(v), error: function(e) p.reject({code: Unknown, message: "Connect failed"})};
-        return p;
+        var promise = new Promise<Unit>();
+        startConnection(session, createStatus, protocol, promise);
+        return promise;
     }
 
-    public function isConnecting():Bool return connecting;
-    public function isConnected():Bool return connected;
+    function startConnection(session:SessionPtr, createStatus:Bool, protocol:NRtClientProtocol, promise:Promise<Unit>):Void {
+        if (state != Idle) {
+            var error = connectionError("Realtime client is already connected or connecting");
+            if (promise != null) promise.reject({code: ConnectionError, message: error.message});
+            else if (listener != null) listener.onError(error);
+            return;
+        }
+        pendingConnect = promise;
+        state = Connecting;
+        awaitingDisconnect = false;
+        var attempt = ++generation;
+        bindTransportCallbacks();
+        var started = runTransport(function() {
+            var scheme = ssl ? "wss" : "ws";
+            var actualPort = port == DEFAULT_PORT ? 7350 : port;
+            var url = '$scheme://$host:$actualPort/ws?lang=en&status=${createStatus}&token=${session.getAuthToken()}';
+            var transportType = protocol == Protobuf ? Binary : Text;
+            transport.connect(url, transportType);
+        });
+        if (!started && generation == attempt && state == Connecting) {
+            onTransportError("Realtime connection could not be started");
+        }
+    }
+
+    public function isConnecting():Bool return state == Connecting;
+    public function isConnected():Bool return state == Connected;
 
     public function disconnect():Void {
-        transport.disconnect();
+        startDisconnect();
+    }
+
+    function startDisconnect():Bool {
+        if (state == Idle || state == Disconnecting) return true;
+        state = Disconnecting;
+        var closingGeneration = generation;
+        var started = runTransport(transport.disconnect);
+        if (generation == closingGeneration && state == Disconnecting) {
+            if (started) {
+                awaitingDisconnect = true;
+                finishConnection(connectionError("Realtime connection closed"));
+            } else {
+                onTransportError(CLOSE_ERROR);
+            }
+        }
+        return started;
     }
 
     public function disconnectAsync():Promise<Unit> {
         var p = new Promise<Unit>();
-        disconnect();
-        p.resolve(null);
+        if (startDisconnect()) p.resolve(null);
+        else p.reject({code: ConnectionError, message: CLOSE_ERROR});
         return p;
     }
 
@@ -337,6 +379,10 @@ class RtClient implements RtClientInterface {
 
     // ===== Internal methods =====
     function sendMessage(type:String, body:Dynamic, ?success:Dynamic->Void, ?error:RtErrorCallback):Void {
+        if (state == Disconnecting || (state == Idle && generation > 0)) {
+            if (error != null) error(connectionError("Realtime connection is closed"));
+            return;
+        }
         var cid = "" + (nextCorrelationId++);
         var msg:Dynamic = {cid: cid};
         Reflect.setField(msg, type, body);
@@ -344,7 +390,13 @@ class RtClient implements RtClientInterface {
         if (success != null || error != null) {
             pendingCallbacks[cid] = {success: success, error: error};
         }
-        transport.send(json);
+        var sent = false;
+        runTransport(function() { sent = transport.send(json); });
+        if (!sent) {
+            var callback = pendingCallbacks[cid];
+            pendingCallbacks.remove(cid);
+            if (callback != null && callback.error != null) callback.error(connectionError("Realtime message could not be sent"));
+        }
     }
 
     function sendHeartbeat():Void {
@@ -352,7 +404,7 @@ class RtClient implements RtClientInterface {
         // No need to send JSON heartbeat messages that the server rejects.
     }
 
-    function processMessage(json:String):Void {
+    function processMessage(json:String, callbacks:Map<String, PendingRequest>, target:RtClientListenerInterface):Void {
         try {
             var msg:Dynamic = haxe.Json.parse(json);
 
@@ -361,23 +413,23 @@ class RtClient implements RtClientInterface {
             var msgCid:String = hasCid ? Reflect.field(msg, "cid") : null;
 
             if (!hasCid || msgCid == null || msgCid == "") {
-                dispatchEvent(msg);
+                dispatchEvent(msg, target);
                 return;
             }
+
+            var callback = callbacks[msgCid];
+            if (callback == null) return;
+            callbacks.remove(msgCid);
 
             // Check for error
             if (Reflect.hasField(msg, "error")) {
                 var errData:Dynamic = Reflect.field(msg, "error");
                 var rtError:NRtError = {
                     code: UNKNOWN,
-                    message: Reflect.hasField(errData, "message") ? Reflect.field(errData, "message") : "Unknown error",
+                    message: errData != null && Reflect.hasField(errData, "message") ? Reflect.field(errData, "message") : "Unknown error",
                     context: []
                 };
-                var cb = pendingCallbacks[msgCid];
-                if (cb != null && cb.error != null) {
-                    cb.error(rtError);
-                    pendingCallbacks.remove(msgCid);
-                }
+                if (callback.error != null) callback.error(rtError);
                 return;
             }
 
@@ -390,17 +442,13 @@ class RtClient implements RtClientInterface {
                 }
             }
 
-            var cb = pendingCallbacks[msgCid];
-            if (cb != null && cb.success != null) {
-                cb.success(data);
-                pendingCallbacks.remove(msgCid);
-            }
+            if (callback.success != null) callback.success(data);
         } catch (e:Dynamic) {
             // Failed to parse message
         }
     }
 
-    function dispatchEvent(msg:Dynamic):Void {
+    function dispatchEvent(msg:Dynamic, listener:RtClientListenerInterface):Void {
         if (listener == null) return;
 
         // Server events have the event type as a key on the root object, e.g. {"channel_message": {...}}
@@ -437,27 +485,98 @@ class RtClient implements RtClientInterface {
         }
     }
 
+    function bindTransportCallbacks():Void {
+        var owner = generation;
+        transport.setConnectCallback(function() queueTransportEvent(owner, onTransportConnected));
+        transport.setDisconnectCallback(function(info) queueTransportEvent(owner, function() onTransportDisconnected(info)));
+        transport.setErrorCallback(function(error) queueTransportEvent(owner, function() onTransportError(error)));
+        transport.setMessageCallback(function(data) queueTransportEvent(owner, function() onTransportMessage(data)));
+    }
+
+    function queueTransportEvent(owner:Int, receive:Void->Void):Void {
+        var event = function() {
+            if (generation == owner) receive();
+        };
+        if (transportDepth > 0) transportEvents.push(event);
+        else event();
+    }
+
+    // Some transports report an error and a close in the same call. Defer
+    // application callbacks until the transport has emitted both notifications.
+    function runTransport(call:Void->Void):Bool {
+        transportDepth++;
+        var completed = true;
+        try call() catch (_:Dynamic) { completed = false; }
+        transportDepth--;
+        if (transportDepth == 0) {
+            var events = transportEvents;
+            transportEvents = [];
+            for (event in events) event();
+        }
+        return completed;
+    }
+
     function onTransportConnected():Void {
-        connected = true;
-        connecting = false;
+        if (state != Connecting) return;
+        state = Connected;
         lastHeartbeat = Timer.stamp();
-        if (listener != null) listener.onConnect();
+        var promise = pendingConnect;
+        pendingConnect = null;
+        if (listener != null) notify(listener.onConnect);
+        if (promise != null) notify(function() promise.resolve(null));
     }
 
     function onTransportDisconnected(info:RtClientDisconnectInfo):Void {
-        connected = false;
-        connecting = false;
-        if (listener != null) listener.onDisconnect(info);
+        if (state == Idle && !awaitingDisconnect) return;
+        awaitingDisconnect = false;
+        var reason = info.reason != null && info.reason != "" ? info.reason : "Realtime connection closed";
+        finishConnection(connectionError(reason), function(target) target.onDisconnect(info));
     }
 
     function onTransportError(error:String):Void {
-        if (listener != null) {
-            var rtError:NRtError = {code: CONNECT_ERROR, message: error, context: new Map<String, String>()};
-            listener.onError(rtError);
+        if (state == Idle) return;
+        awaitingDisconnect = true;
+        var failure = connectionError(error);
+        runTransport(function() {
+            // A transport may report the error before it marks the socket closed.
+            // Deliver any resulting close only after the error is settled.
+            try {
+                if (transport.isConnected() || transport.isConnecting()) transport.disconnect();
+            } catch (_:Dynamic) {}
+            finishConnection(failure, function(target) target.onError(failure));
+        });
+    }
+
+    function finishConnection(error:NRtError, ?report:RtClientListenerInterface->Void):Void {
+        state = Idle;
+        var events = messageQueue;
+        messageQueue = [];
+        var callbacks = pendingCallbacks;
+        pendingCallbacks = new Map<String, PendingRequest>();
+        var promise = pendingConnect;
+        pendingConnect = null;
+        var target = listener;
+
+        // Process responses received before the close against the old owners,
+        // even if an observer reconnects while one of them is being delivered.
+        for (message in events) processMessage(message, callbacks, target);
+        if (report != null && target != null) notify(function() report(target));
+        if (promise != null) notify(function() promise.reject({code: ConnectionError, message: error.message}));
+        for (callback in callbacks) {
+            if (callback.error != null) notify(function() callback.error(error));
         }
     }
 
+    static function connectionError(message:String):NRtError {
+        return {code: CONNECT_ERROR, message: message, context: []};
+    }
+
+    static function notify(callback:Void->Void):Void {
+        // An observer must not prevent other requests from settling.
+        try callback() catch (_:Dynamic) {}
+    }
+
     function onTransportMessage(data:NBytes):Void {
-        messageQueue.push(data);
+        if (state != Idle || generation == 0) messageQueue.push(data);
     }
 }

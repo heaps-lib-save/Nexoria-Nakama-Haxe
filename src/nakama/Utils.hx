@@ -12,6 +12,6 @@ class Utils {
      * @return UNIX timestamp in milliseconds. / UNIX 毫秒时间戳。
      */
     public static function getUnixTimestampMs():NTimestamp {
-        return Std.int(Date.now().getTime());
+        return haxe.Int64.fromFloat(Date.now().getTime());
     }
 }

@@ -135,14 +135,22 @@ class WebSocketTransport implements RtTransportInterface {
         connecting = true;
 
 #if js
+        var previous = ws;
+        ws = null;
+        connected = false;
         try {
-            ws = new WebSocket(url);
-            ws.onopen = function(event) {
+            if (previous != null) previous.close();
+            var socket = new WebSocket(url);
+            ws = socket;
+            socket.onopen = function(event) {
+                if (ws != socket || !connecting) return;
                 connected = true;
                 connecting = false;
                 if (connectCallback != null) connectCallback();
             };
-            ws.onclose = function(event:CloseEvent) {
+            socket.onclose = function(event:CloseEvent) {
+                if (ws != socket) return;
+                ws = null;
                 connected = false;
                 connecting = false;
                 if (disconnectCallback != null) {
@@ -154,12 +162,16 @@ class WebSocketTransport implements RtTransportInterface {
                     disconnectCallback(info);
                 }
             };
-            ws.onerror = function(event) {
+            socket.onerror = function(event) {
+                if (ws != socket) return;
+                connected = false;
+                connecting = false;
                 if (errorCallback != null) {
                     errorCallback("WebSocket connection error");
                 }
             };
-            ws.onmessage = function(event:MessageEvent) {
+            socket.onmessage = function(event:MessageEvent) {
+                if (ws != socket) return;
                 if (messageCallback != null) {
                     var data:NBytes = event.data;
                     messageCallback(data);
@@ -186,14 +198,18 @@ class WebSocketTransport implements RtTransportInterface {
      */
     public function disconnect():Void {
 #if js
+        connected = false;
+        connecting = false;
         if (ws != null) {
             ws.close();
         }
-#elseif (sys || hxnodejs)
+#else
+#if (sys || hxnodejs)
         sysImpl.disconnect();
 #end
         connected = false;
         connecting = false;
+#end
     }
 
     /** @inheritdoc */

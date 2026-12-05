@@ -10,11 +10,13 @@ class Promise<T> {
     var onSuccess:T->Void;
     var onError:ErrorCallback;
     var resolved:Bool;
+    var rejected:Bool;
     var result:Null<T>;
     var error:NError;
 
     public function new() {
         resolved = false;
+        rejected = false;
     }
 
     /**
@@ -28,14 +30,13 @@ class Promise<T> {
      * @return this Promise for chaining. / 返回此 Promise 以支持链式调用。
      */
     public function then(success:T->Void, ?error:ErrorCallback):Promise<T> {
-        onSuccess = success;
-        onError = error;
-        if (resolved) {
-            if (result != null) {
-                if (onSuccess != null) onSuccess(result);
-            } else if (error != null) {
-                if (onError != null) onError(this.error);
-            }
+        if (!resolved) {
+            onSuccess = success;
+            onError = error;
+        } else if (rejected) {
+            if (error != null) error(this.error);
+        } else if (success != null) {
+            success(result);
         }
         return this;
     }
@@ -45,9 +46,12 @@ class Promise<T> {
      * 用成功值决议 Promise。Void 类型的 Promise 传 null。
      */
     public function resolve(value:Null<T>):Void {
+        if (resolved) return;
         result = value;
         resolved = true;
-        if (onSuccess != null) onSuccess(value);
+        var callback = onSuccess;
+        clearCallbacks();
+        if (callback != null) callback(value);
     }
 
     /**
@@ -55,8 +59,17 @@ class Promise<T> {
      * 用错误拒绝 Promise。
      */
     public function reject(err:NError):Void {
+        if (resolved) return;
         error = err;
         resolved = true;
-        if (onError != null) onError(err);
+        rejected = true;
+        var callback = onError;
+        clearCallbacks();
+        if (callback != null) callback(err);
+    }
+
+    function clearCallbacks():Void {
+        onSuccess = null;
+        onError = null;
     }
 }

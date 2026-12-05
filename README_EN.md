@@ -287,7 +287,8 @@ trace(loggedOut);  // true
 | `getUserId()` | `String` | The authenticated user's UUID |
 | `getUsername()` | `String` | The authenticated user's display name |
 | `isExpired()` | `Bool` | Whether the access token has expired |
-| `getExpireTimeMs()` | `NTimestamp` | Token expiration timestamp in milliseconds |
+| `isRefreshExpired()` | `Bool` | Whether the refresh token is expired, missing, or invalid |
+| `getExpireTime()` | `NTimestamp` | Access token expiration as a Unix timestamp in milliseconds |
 | `getVariables()` | `NStringMap` | Key-value pairs from the auth response |
 
 ---
@@ -667,6 +668,7 @@ Create a realtime client with a custom WebSocket transport.
 | Method | Description |
 |--------|-------------|
 | `connect(session, createStatus)` | Open WebSocket connection |
+| `connectAsync(session, createStatus)` | Resolves when the WebSocket opens and rejects on handshake failure or early close |
 | `disconnect()` | Close connection |
 | `isConnected()` | Check connection state |
 | `setListener(listener)` | Set event listener |

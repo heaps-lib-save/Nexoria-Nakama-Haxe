@@ -81,6 +81,19 @@ Each method has a callback variant and an `Async` variant returning `Promise<T>`
 | Neko | `sys.net.Socket` | Supported |
 | JavaScript (JS) | Browser `WebSocket` | Supported |
 
+浏览器端使用 `ClientFactory.createDefaultClient` 发送 REST 请求，跨域请求由服务端配置 CORS。设备认证遇到连接失败、空响应或无效的会话响应时，通过失败回调返回错误。访问令牌和刷新令牌分别用各自的 `exp` 判断过期。
+
+实时连接的 `connectAsync` 在 WebSocket 打开后完成，握手失败会返回错误。对于等待服务端响应的实时请求，发送失败或收到响应前断线时会返回错误。
+
+## 运行回归测试
+
+以下测试在本机运行，无需启动 Nakama。浏览器测试需要 Node.js 18+ 和 Chrome 或 Chromium。
+
+```sh
+haxe -cp src -cp test -main SdkRegression --interp
+node test/browser-regression.cjs "/path/to/chrome"
+```
+
 ## License / 许可证
 
 Apache 2.0 — Ported from [nakama-cpp](https://github.com/heroiclabs/nakama-cpp) v2.9.0

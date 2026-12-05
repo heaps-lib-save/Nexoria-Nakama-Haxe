@@ -2,6 +2,7 @@ package nakama;
 
 import nakama.data.*;
 import nakama.transport.*;
+import nakama.transport.HttpTransportInterface.InternalStatusCodes;
 import nakama.realtime.*;
 import haxe.Json;
 
@@ -100,30 +101,32 @@ class Client implements ClientInterface {
             body: body != null ? body : ""
         };
 
-        transport.request(req, function(response:NHttpResponse) {
-            if (response.statusCode == 200) {
-                if (onSuccess != null) onSuccess(response.body);
-            } else {
-                handleHttpError(response, onError);
-            }
-        });
+        transport.request(req, response -> handleHttpResponse(response, onSuccess, onError));
+    }
+
+    function handleHttpResponse(response:NHttpResponse, onSuccess:String->Void, onError:ErrorCallback):Void {
+        if (response.statusCode == 200 && (response.errorMessage == null || response.errorMessage == "")) {
+            if (onSuccess != null) onSuccess(response.body);
+        } else {
+            handleHttpError(response, onError);
+        }
     }
 
     function handleHttpError(response:NHttpResponse, onError:ErrorCallback):Void {
-        var error:NError;
-        try {
-            var errorJson = Json.parse(response.body);
-            error = {
-                message: Reflect.field(errorJson, "message") != null ? Reflect.field(errorJson, "message") : response.errorMessage,
-                code: mapHttpStatusToErrorCode(response.statusCode)
-            };
-        } catch (e:Dynamic) {
-            error = {
-                message: response.errorMessage != "" ? response.errorMessage : 'HTTP error ${response.statusCode}',
-                code: mapHttpStatusToErrorCode(response.statusCode)
-            };
+        var message = response.errorMessage;
+        if (response.body != null && response.body != "") {
+            try {
+                var serverMessage:Dynamic = Reflect.field(Json.parse(response.body), "message");
+                if (Std.isOfType(serverMessage, String) && serverMessage != "") message = serverMessage;
+            } catch (_:haxe.Exception) {}
         }
+        reportError({
+            message: message != null && message != "" ? message : "HTTP error " + response.statusCode,
+            code: mapHttpStatusToErrorCode(response.statusCode)
+        }, onError);
+    }
 
+    function reportError(error:NError, onError:ErrorCallback):Void {
         if (onError != null) {
             onError(error);
         } else if (defaultErrorCallback != null) {
@@ -138,7 +141,9 @@ class Client implements ClientInterface {
             case 403: PermissionDenied;
             case 404: NotFound;
             case 409: AlreadyExists;
-            case 500, 502, 503: ConnectionError;
+            case 0, 500, 502, 503, InternalStatusCodes.CONNECTION_ERROR: ConnectionError;
+            case InternalStatusCodes.CANCELLED_BY_USER: CancelledByUser;
+            case InternalStatusCodes.NOT_INITIALIZED_ERROR, InternalStatusCodes.INTERNAL_TRANSPORT_ERROR: InternalError;
             default: Unknown;
         }
     }
@@ -173,9 +178,7 @@ class Client implements ClientInterface {
         };
         if (vars != null) bodyObj.vars = stringMapToDynamic(vars);
         var body = Json.stringify(bodyObj);
-        sendRequest(POST, "/v2/account/authenticate/device?create=" + (create == true) + "&username=" + StringTools.urlEncode(u), body, serverKey + ":", function(json:String) {
-            if (successCallback != null) successCallback(parseSession(json));
-        }, errorCallback);
+        sendSessionRequest("/v2/account/authenticate/device?create=" + (create == true) + "&username=" + StringTools.urlEncode(u), body, successCallback, errorCallback);
     }
 
     public function authenticateEmail(email:String, password:String, ?username:String, ?create:Bool, ?vars:NStringMap, ?successCallback:SessionPtr->Void, ?errorCallback:ErrorCallback):Void {
@@ -189,9 +192,7 @@ class Client implements ClientInterface {
         };
         if (vars != null) bodyObj.vars = stringMapToDynamic(vars);
         var body = Json.stringify(bodyObj);
-        sendRequest(POST, "/v2/account/authenticate/email?create=" + c + "&username=" + StringTools.urlEncode(u), body, serverKey + ":", function(json:String) {
-            if (successCallback != null) successCallback(parseSession(json));
-        }, errorCallback);
+        sendSessionRequest("/v2/account/authenticate/email?create=" + c + "&username=" + StringTools.urlEncode(u), body, successCallback, errorCallback);
     }
 
     public function authenticateFacebook(accessToken:String, ?username:String, ?create:Bool, ?importFriends:Bool, ?vars:NStringMap, ?successCallback:SessionPtr->Void, ?errorCallback:ErrorCallback):Void {
@@ -206,9 +207,7 @@ class Client implements ClientInterface {
         };
         if (vars != null) bodyObj.vars = stringMapToDynamic(vars);
         var body = Json.stringify(bodyObj);
-        sendRequest(POST, "/v2/account/authenticate/facebook?create=" + c + "&username=" + StringTools.urlEncode(u) + "&import=" + imp, body, serverKey + ":", function(json:String) {
-            if (successCallback != null) successCallback(parseSession(json));
-        }, errorCallback);
+        sendSessionRequest("/v2/account/authenticate/facebook?create=" + c + "&username=" + StringTools.urlEncode(u) + "&import=" + imp, body, successCallback, errorCallback);
     }
 
     public function authenticateGoogle(accessToken:String, ?username:String, ?create:Bool, ?vars:NStringMap, ?successCallback:SessionPtr->Void, ?errorCallback:ErrorCallback):Void {
@@ -221,9 +220,7 @@ class Client implements ClientInterface {
         };
         if (vars != null) bodyObj.vars = stringMapToDynamic(vars);
         var body = Json.stringify(bodyObj);
-        sendRequest(POST, "/v2/account/authenticate/google?create=" + c + "&username=" + StringTools.urlEncode(u), body, serverKey + ":", function(json:String) {
-            if (successCallback != null) successCallback(parseSession(json));
-        }, errorCallback);
+        sendSessionRequest("/v2/account/authenticate/google?create=" + c + "&username=" + StringTools.urlEncode(u), body, successCallback, errorCallback);
     }
 
     public function authenticateGameCenter(playerId:String, bundleId:String, timestampSeconds:NTimestamp, salt:String, signature:String, publicKeyUrl:String, ?username:String, ?create:Bool, ?vars:NStringMap, ?successCallback:SessionPtr->Void, ?errorCallback:ErrorCallback):Void {
@@ -241,9 +238,7 @@ class Client implements ClientInterface {
         };
         if (vars != null) bodyObj.vars = stringMapToDynamic(vars);
         var body = Json.stringify(bodyObj);
-        sendRequest(POST, "/v2/account/authenticate/gamecenter?create=" + c + "&username=" + StringTools.urlEncode(u), body, serverKey + ":", function(json:String) {
-            if (successCallback != null) successCallback(parseSession(json));
-        }, errorCallback);
+        sendSessionRequest("/v2/account/authenticate/gamecenter?create=" + c + "&username=" + StringTools.urlEncode(u), body, successCallback, errorCallback);
     }
 
     public function authenticateApple(token:String, ?username:String, ?create:Bool, ?vars:NStringMap, ?successCallback:SessionPtr->Void, ?errorCallback:ErrorCallback):Void {
@@ -256,9 +251,7 @@ class Client implements ClientInterface {
         };
         if (vars != null) bodyObj.vars = stringMapToDynamic(vars);
         var body = Json.stringify(bodyObj);
-        sendRequest(POST, "/v2/account/authenticate/apple?create=" + c + "&username=" + StringTools.urlEncode(u), body, serverKey + ":", function(json:String) {
-            if (successCallback != null) successCallback(parseSession(json));
-        }, errorCallback);
+        sendSessionRequest("/v2/account/authenticate/apple?create=" + c + "&username=" + StringTools.urlEncode(u), body, successCallback, errorCallback);
     }
 
     public function authenticateCustom(id:String, ?username:String, ?create:Bool, ?vars:NStringMap, ?successCallback:SessionPtr->Void, ?errorCallback:ErrorCallback):Void {
@@ -271,9 +264,7 @@ class Client implements ClientInterface {
         };
         if (vars != null) bodyObj.vars = stringMapToDynamic(vars);
         var body = Json.stringify(bodyObj);
-        sendRequest(POST, "/v2/account/authenticate/custom?create=" + c + "&username=" + StringTools.urlEncode(u), body, serverKey + ":", function(json:String) {
-            if (successCallback != null) successCallback(parseSession(json));
-        }, errorCallback);
+        sendSessionRequest("/v2/account/authenticate/custom?create=" + c + "&username=" + StringTools.urlEncode(u), body, successCallback, errorCallback);
     }
 
     public function authenticateSteam(token:String, ?username:String, ?create:Bool, ?vars:NStringMap, ?successCallback:SessionPtr->Void, ?errorCallback:ErrorCallback):Void {
@@ -286,9 +277,7 @@ class Client implements ClientInterface {
         };
         if (vars != null) bodyObj.vars = stringMapToDynamic(vars);
         var body = Json.stringify(bodyObj);
-        sendRequest(POST, "/v2/account/authenticate/steam?create=" + c + "&username=" + StringTools.urlEncode(u), body, serverKey + ":", function(json:String) {
-            if (successCallback != null) successCallback(parseSession(json));
-        }, errorCallback);
+        sendSessionRequest("/v2/account/authenticate/steam?create=" + c + "&username=" + StringTools.urlEncode(u), body, successCallback, errorCallback);
     }
 
     public function authenticateRefresh(session:SessionPtr, ?vars:NStringMap, ?successCallback:SessionPtr->Void, ?errorCallback:ErrorCallback):Void {
@@ -297,9 +286,7 @@ class Client implements ClientInterface {
         };
         if (vars != null) bodyObj.vars = stringMapToDynamic(vars);
         var body = Json.stringify(bodyObj);
-        sendRequest(POST, "/v2/account/session/refresh", body, serverKey + ":", function(json:String) {
-            if (successCallback != null) successCallback(parseSession(json));
-        }, errorCallback);
+        sendSessionRequest("/v2/account/session/refresh", body, successCallback, errorCallback);
     }
 
     public function sessionLogout(session:SessionPtr, ?successCallback:Void->Void, ?errorCallback:ErrorCallback):Void {
@@ -882,24 +869,35 @@ class Client implements ClientInterface {
             queryArgs: [],
             body: body
         };
-        transport.request(req, function(response:NHttpResponse) {
-            if (response.statusCode == 200) {
-                if (successCallback != null) successCallback(Json.parse(response.body));
-            } else {
-                handleHttpError(response, errorCallback);
-            }
-        });
+        transport.request(req, response -> handleHttpResponse(response, json -> {
+            if (successCallback != null) successCallback(Json.parse(json));
+        }, errorCallback));
     }
 
     public function rpcAsync(session:SessionPtr, id:String, ?payload:String):Promise<NRpc> { var p = new Promise<NRpc>(); rpc(session, id, payload, function(r) p.resolve(r), function(e) p.reject(e)); return p; }
     public function rpcWithHttpKeyAsync(httpKey:String, id:String, ?payload:String):Promise<NRpc> { var p = new Promise<NRpc>(); rpcWithHttpKey(httpKey, id, payload, function(r) p.resolve(r), function(e) p.reject(e)); return p; }
 
     // ===== Session helper =====
+    function sendSessionRequest(path:String, body:String, onSuccess:SessionPtr->Void, onError:ErrorCallback):Void {
+        sendRequest(POST, path, body, serverKey + ":", json -> {
+            var session:SessionPtr;
+            try {
+                session = parseSession(json);
+            } catch (_:haxe.Exception) {
+                reportError({code: InternalError, message: "Invalid authentication response"}, onError);
+                return;
+            }
+            if (onSuccess != null) onSuccess(session);
+        }, onError);
+    }
+
     function parseSession(json:String):SessionPtr {
         var data:Dynamic = Json.parse(json);
-        var token:String = Reflect.field(data, "token") != null ? Reflect.field(data, "token") : "";
+        var token:Dynamic = Reflect.field(data, "token");
+        if (!Std.isOfType(token, String) || token == "") throw new haxe.Exception("Missing authentication token");
         var refreshToken:String = Reflect.field(data, "refresh_token") != null ? Reflect.field(data, "refresh_token") : "";
         var session = new Session(token, refreshToken);
+        if (session.getExpireTime() == 0) throw new haxe.Exception("Invalid authentication token");
         if (Reflect.field(data, "created") != null) session.created = Reflect.field(data, "created");
         return session;
     }

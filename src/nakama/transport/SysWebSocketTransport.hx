@@ -10,7 +10,6 @@ import sys.net.Socket;
 import sys.net.Host;
 import haxe.io.Bytes;
 import haxe.io.BytesBuffer;
-import haxe.io.Error;
 import haxe.Timer;
 
 /**
@@ -353,7 +352,7 @@ class SysWebSocketTransport implements RtTransportInterface {
             return;
         }
 
-        readSocketToBuffer();
+        if (!readSocketToBuffer()) return;
         var response = tryParseHandshakeResponse();
         if (response == "ok") {
             state = STATE_CONNECTED;
@@ -376,10 +375,15 @@ class SysWebSocketTransport implements RtTransportInterface {
      * 返回 "ok"、"error" 或 null（需要更多数据）。
      */
     function tryParseHandshakeResponse():String {
+        if (recvBuffer.length == 0) return null;
         var data = recvBuffer.getBytes();
+        recvBuffer = new BytesBuffer();
         var str = data.toString();
         var endIdx = str.indexOf("\r\n\r\n");
-        if (endIdx < 0) return null; // Need more data / 需要更多数据
+        if (endIdx < 0) {
+            recvBuffer.add(data);
+            return null;
+        }
 
         var header = str.substr(0, endIdx);
 
@@ -404,7 +408,6 @@ class SysWebSocketTransport implements RtTransportInterface {
         // Remove header from buffer, keep any remaining post-header data
         // 从缓冲区移除头部，保留头部之后的剩余数据
         var remaining = str.substr(endIdx + 4);
-        recvBuffer = new BytesBuffer();
         if (remaining.length > 0) {
             recvBuffer.addBytes(Bytes.ofString(remaining), 0, remaining.length);
         }
@@ -430,7 +433,7 @@ class SysWebSocketTransport implements RtTransportInterface {
         }
 
         // Read from socket / 从套接字读取
-        readSocketToBuffer();
+        if (!readSocketToBuffer()) return;
 
         // Parse frames / 解析帧
         parseFrames();
@@ -459,10 +462,11 @@ class SysWebSocketTransport implements RtTransportInterface {
         // Flush send queue to send close frame
         // 刷新发送队列以发送关闭帧
         flushSendQueue();
+        if (state != STATE_DISCONNECTING) return;
 
         // Wait briefly for close frame from server
         // 短暂等待服务器的关闭帧
-        readSocketToBuffer();
+        if (!readSocketToBuffer()) return;
         parseFrames();
 
         // After timeout or close received, force close
@@ -491,21 +495,25 @@ class SysWebSocketTransport implements RtTransportInterface {
      * 从套接字读取可用数据到接收缓冲区。
      * 非阻塞 — 无数据可用时立即返回。
      */
-    function readSocketToBuffer():Void {
+    function readSocketToBuffer():Bool {
         try {
+            // TLS may have buffered data even when the underlying socket is not readable.
+            if (!useSsl && Socket.select([socket], null, null, 0).read.length == 0) return true;
             var buf = Bytes.alloc(8192);
-            var n = socket.input.readBytes(buf, 0, 8192);
-            if (n > 0) {
-
-                recvBuffer.addBytes(buf, 0, n);
+            var received = socket.input.readBytes(buf, 0, buf.length);
+            if (received == 0 && !useSsl) throw new haxe.io.Eof();
+            if (received > 0) {
+                recvBuffer.addBytes(buf, 0, received);
                 lastActivity = Timer.stamp();
             }
+            return true;
         } catch (e:haxe.io.Error) {
-            if (e == haxe.io.Error.Blocked) return;
+            if (e == haxe.io.Error.Blocked) return true;
             handleError('Read error: $e');
         } catch (e:Dynamic) {
             handleError('Read error: $e');
         }
+        return false;
     }
 
     /**
@@ -516,16 +524,20 @@ class SysWebSocketTransport implements RtTransportInterface {
      * 每个完整帧调用 handleFrame() 处理。
      */
     function parseFrames():Void {
-        while (true) {
+        while (recvBuffer.length >= 2) {
             var data = recvBuffer.getBytes();
-            if (data.length < 2) break;
-
+            recvBuffer = new BytesBuffer();
             var header = WebSocketFrame.decodeFrameHeader(data, 0);
-            if (header == null) break;
+            if (header == null) {
+                recvBuffer.add(data);
+                break;
+            }
 
             var totalLen = header.headerLen + header.payloadLen;
-            if (data.length < totalLen) break; // Need more data / 需要更多数据
-
+            if (data.length < totalLen) {
+                recvBuffer.add(data);
+                break;
+            }
 
             // Extract payload / 提取载荷
             var rawPayload = data.sub(header.headerLen, header.payloadLen);
@@ -538,11 +550,9 @@ class SysWebSocketTransport implements RtTransportInterface {
 
             // Remove processed frame from buffer / 从缓冲区移除已处理的帧
             var remaining = data.length - totalLen;
-            var newBuffer = new BytesBuffer();
             if (remaining > 0) {
-                newBuffer.addBytes(data, totalLen, remaining);
+                recvBuffer.addBytes(data, totalLen, remaining);
             }
-            recvBuffer = newBuffer;
 
             lastActivity = Timer.stamp();
             handleFrame(header.opcode, header.isFin, payload);
@@ -602,39 +612,24 @@ class SysWebSocketTransport implements RtTransportInterface {
      * 剩余数据保留在发送队列中等待下次 tick。
      */
     function flushSendQueue():Void {
+        if (sendQueue.length == 0) return;
+        var allBytes = sendQueue.getBytes();
+        var written = 0;
         try {
-            var allBytes = sendQueue.getBytes();
-            if (allBytes.length == 0) return;
-
-            var written = 0;
-            try {
-                socket.output.writeBytes(allBytes, 0, allBytes.length);
-                written = allBytes.length;
-            } catch (e:haxe.io.Error) {
-                if (e == haxe.io.Error.Blocked) {
-                    // Write what we can / 尽可能多地写入
-                    var smallBuf = Bytes.alloc(Std.int(Math.min(allBytes.length, 4096)));
-                    for (i in 0...smallBuf.length) smallBuf.set(i, allBytes.get(i));
-                    socket.output.writeBytes(smallBuf, 0, smallBuf.length);
-                    written = smallBuf.length;
-                } else {
-                    throw e;
-                }
-            }
-
-            if (written > 0) {
-
-                var remaining = allBytes.length - written;
-                if (remaining > 0) {
-                    var newQueue = new BytesBuffer();
-                    newQueue.addBytes(allBytes, written, remaining);
-                    sendQueue = newQueue;
-                } else {
-                    sendQueue = new BytesBuffer();
-                }
+            written = socket.output.writeBytes(allBytes, 0, allBytes.length);
+        } catch (e:haxe.io.Error) {
+            if (e != haxe.io.Error.Blocked) {
+                handleError('Write error: $e');
+                return;
             }
         } catch (e:Dynamic) {
             handleError('Write error: $e');
+            return;
+        }
+        sendQueue = new BytesBuffer();
+        var remaining = allBytes.length - written;
+        if (remaining > 0) {
+            sendQueue.addBytes(allBytes, written, remaining);
         }
     }
 
